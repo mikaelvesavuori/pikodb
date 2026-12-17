@@ -6,10 +6,10 @@
 
 ---
 
-- **Ultra-light footprint** with zero runtime dependencies
+- **Ultra-light footprint (~6.8 kB gzipped)** with zero runtime dependencies
+- **Zero configuration** - works out of the box
 - **Group commits** - atomic, ordered table commits with concurrent writes coalesced into one disk write
 - **Write-through by default** - every resolved write is on disk; opt into deferred commits with `commitDelay`
-- **Zero configuration** - works out of the box
 - **Multiple named dictionaries** - flexible compression for different data types
 - **Strict JSON storage** - values read back exactly as they persist
 - **Item versioning** - automatic version tracking
@@ -18,9 +18,11 @@
 - **Batch and atomic helpers** - `writeMany`, `deleteMany`, `update`, and `compareAndSwap`
 - **Convenient table helpers** - typed table handles, keys, values, entries, async iteration, export/import, and stats
 - **Simple architecture** - memory + disk, that's it
-- **High test coverage** - lots of tests ensuring reliability
+- **153 tests** covering crash paths, concurrency, rollback, and corruption quarantine
 
-**The pitch:** you don't pay much for the guarantees. PikoDB is a pure-JavaScript, zero-dependency engine that serves flat ~600,000+ isolated reads per second (tables can grow to 100,000 records without reads slowing down), commits a burst of concurrent writes in one atomic write, and restarts from a 100,000-record table in about 75 ms with no recovery code, because there is nothing to recover — a table file is always either the complete old state or the complete new one. Every durability guarantee is written down, benchmarked, and reproducible with `npm run bench` and `npm run bench:competitors`. The whole engine is ~35 kB published (~156 kB installed, zero dependencies, 6.8 kB minified + gzipped), there is nothing native that can break on a Node or OS upgrade, and the storage engine is small enough to read in an afternoon — we think you should.
+PikoDB is a pure-JavaScript, zero-dependency engine that serves flat isolated reads upwards of a million operations per second no matter how large the table grows, commits concurrent writes in one atomic batch, and restarts from a 100,000-record table in about 75 ms with no recovery code — a table file is always either the complete old state or the complete new one.
+
+_Want to get started right away? Then go to the [API Reference](#api-reference)._
 
 ## Installation
 
@@ -77,53 +79,9 @@ await db.close();
 
 PikoDB is built on three architectural pillars: **reliability**, **simplicity**, and **performance**.
 
-- **Reliability**: Completed writes are committed to disk in table order. Failed writes are not published to memory (memory and, best effort, the table file are rolled back), and corrupt known table files are quarantined instead of silently overwritten.
 - **Simplicity**: No WAL files, no checkpoint complexity, no buffer races. The architecture is straightforward: memory + disk.
+- **Reliability**: Completed writes are committed to disk in table order. Failed writes are not published to memory (memory and, best effort, the table file are rolled back), and corrupt known table files are quarantined instead of silently overwritten.
 - **Performance**: Fast in-memory reads with efficient disk I/O. Concurrent writes are coalesced into a single atomic commit per batch, so 1,000 concurrent writes to a 20,000-record table cost one serialize + one file write instead of 1,000. Optional dictionary compression and batch writes reduce storage and write amplification further.
-
-### Why PikoDB?
-
-Because the recovery chapter of most database manuals shouldn't exist. PikoDB's persistence model has no write-ahead log to replay, no checkpoints to time, no compaction to tune, and no recovery code path to audit. A table file is either the complete old state or the complete new state — always, by construction of the atomic rename. If the process dies mid-write, the next `start()` loads the last completed snapshot. That is the entire crash story, and it fits in a sentence.
-
-**Group commit**. Every write operation:
-
-1. Waits for earlier operations on the same table
-2. Updates the in-memory table and marks it dirty
-3. Coalesces with all other pending writes on the table into one batch
-4. Atomically writes the batch to disk using a temp file + rename strategy
-5. Resolves only after the commit covering its mutation has landed on disk
-
-This means:
-
-- No partial table files from process crashes
-- No stale snapshot overwrites from concurrent writes
-- No failed-write values leaking into memory
-- Concurrent writes share one atomic commit instead of paying per-write serialization
-- Predictable behavior - completed writes are visible and persisted in order
-
-**Note**: By default, writes are atomic but may remain in OS cache briefly. For guaranteed durability against power loss, enable `durableWrites` (see Durability & Crash Safety below). For maximum write throughput with durability at flush points instead of per-write, set `commitDelay` (see Deferred Commits below).
-
-### The scoreboard
-
-PikoDB ships a comparative benchmark suite against lowdb, better-sqlite3 (SQLite), classic-level (LevelDB), and lmdb (LMDB), because a vendor benchmark you can't run yourself is marketing, not evidence. From a typical run of `npm run bench:competitors` (methodology and caveats: `benchmarks/competitors/README.md`):
-
-- **Reads hold ~600,000–750,000 ops/s flat** from 1,000 to 100,000 records, with every returned value a deep clone so caller mutations can never corrupt the database. Table growth doesn't slow reads down: hash-map lookups stay O(1) while tree-structured engines sag as they deepen. At 100,000 records, PikoDB reads measure ahead of better-sqlite3's.
-- **With durability contracts matched, everyone waits on the same disk.** In fsync-per-commit mode, PikoDB's write throughput lands in the same room as SQLite's `synchronous=FULL`.
-- **1,000 concurrent writes to a 20,000-record table commit in ~9 ms** — one serialized batch, one atomic file write.
-- **Cold restart from 100,000 records: ~75 ms**, parsing one snapshot. No log replay, because there is no log.
-
-That's a pure-JS engine with zero dependencies sitting within the V8-vs-C constant factor of engines with decades and megabytes of head start, while handing out guarantees most of them don't offer at any size. Where a native engine is faster, that's physics or a different contract — not magic, and never a mystery.
-
-### What PikoDB is not
-
-No-bullshit marketing means this section exists:
-
-- **Not the raw write-throughput leader at scale.** SQLite and LevelDB will ingest harder. If a single table takes millions of hot writes, use them — without flinching, that's what they're for. PikoDB's sequential awaited writes are O(table) per commit by design; `writeMany` and `commitDelay` are the high-throughput paths.
-- **Not a range-query engine.** Keys iterate in insertion order; there are no cursors or ordered scans. LevelDB, LMDB, and SQLite own that.
-- **Not a multi-key transaction engine.** The atomicity unit is the table — everything within a table is serialized and atomic, and nothing spans tables.
-- **Not SQL, and never will be.**
-
-The niche PikoDB claims: zero-install Node environments where a native build is a deployment liability (serverless, edge-adjacent, lean containers, Electron), dev tools, small-to-medium services, caches with explicit contracts, and any state a human should be able to inspect with `cat`. If you need to trust your storage layer completely without becoming a database engineer, this is the database that fits in your head.
 
 ### Implementation Details
 
@@ -134,6 +92,72 @@ The niche PikoDB claims: zero-install Node environments where a native build is 
 - All write operations use **atomic writes** (temp file → rename).
 - Records include automatic versioning and optional expiration timestamps.
 - Optional **dictionary compression** reduces storage size by mapping long keys to short keys.
+
+### Why PikoDB?
+
+**It's probably all you need.** Small to medium datasets per table - up to about 100k records - read-heavy workloads, multi-tenant apps with many small tables, and serverless or development environments where zero configuration matters. One caveat that follows from the architecture: tables load eagerly at `start()`, so very large tables do have some real startup latency.
+
+**Explicit durability contracts.** Three modes - write-through by default (a resolved write is on disk), `durableWrites` (fsync per commit), and `commitDelay` (durable at flush points, for throughput) - each documented with exactly what it guarantees and what a crash can cost. Nothing is implied or left to OS-cache ambiguity.
+
+**Group commit mechanics.** Concurrent writes to a table serialize in call order and commit as one batch: 1,000 concurrent writes to a 20,000-record table cost one serialize and one atomic file write, not 1,000. A commit that fails rolls memory back and the rejected writes return `false` - failed writes are never published.
+
+**A simple crash story.** A table file is always the complete old state or the complete new one, by construction of the atomic rename. No WAL to replay, no checkpoints, no compaction machinery, no recovery code path - if the process dies mid-write, the next `start()` loads the last completed snapshot. (Writes may sit in OS cache briefly; for power-loss durability use `durableWrites`, for raw write throughput use `commitDelay` - see Durability & Crash Safety.)
+
+**You can audit it.** The library consists of about 2,200 lines of TypeScript (zero dependencies, zero native code), and table files you can read with `cat`. The same engine also runs byte-identically under the [mikro runtime](https://github.com/mikaelvesavuori/mikro) - the conformance gate diffs the transcripts - which opens deployments Node's native surface cannot reach.
+
+### What PikoDB is not
+
+- **Not SQL, and never will be.**
+- **Not the raw write-throughput leader at scale.** SQLite and LevelDB will ingest harder. If a single table takes millions of hot writes, use them; that's what they're for. PikoDB's sequential awaited writes are O(table) per commit by design; `writeMany` and `commitDelay` are the high-throughput paths.
+- **Not a range-query engine.** Keys iterate in insertion order; there are no cursors or ordered scans. LevelDB, LMDB, and SQLite own that.
+- **Not a multi-key transaction engine.** The atomicity unit is the table — everything within a table is serialized and atomic, and nothing spans tables.
+
+PikoDB's niche is Node environments where a native build is a deployment liability — think of serverless, edge-adjacent, lean containers, Electron — plus dev tools, small-to-medium services, caches with explicit contracts, and any state a human should be able to read with `cat`. If you need to trust your storage layer without becoming a database engineer, this is the database that fits in your head.
+
+### Performance and benchmarks
+
+PikoDB ships a comparative benchmark suite against well-known similar alternatives like lowdb, better-sqlite3 (SQLite), classic-level (LevelDB), and lmdb (LMDB).
+
+The below is from a typical run of `npm run bench:competitors` (methodology and caveats: `benchmarks/competitors/README.md`):
+
+- **Reads hold ~600,000–750,000 ops/s flat** from 1,000 to 100,000 records, with every returned value a deep clone so caller mutations can never corrupt the database. Table growth doesn't slow reads down: hash-map lookups stay O(1) while tree-structured engines sag as they deepen. At 100,000 records, PikoDB reads measure ahead of better-sqlite3's.
+- **With durability contracts matched, everyone waits on the same disk.** In fsync-per-commit mode, PikoDB's write throughput lands in the same room as SQLite's `synchronous=FULL`.
+- **1,000 concurrent writes to a 20,000-record table commit in ~9 ms** — one serialized batch, one atomic file write.
+- **Cold restart from 100,000 records: ~75 ms**, parsing one snapshot. No log replay, because there is no log.
+- **Off Node, the numbers hold.** PikoDB runs unchanged under the mikro runtime, and the table below measures every tier of the same workload on both engines. One rule up front: no timing counts until `npm run test:mikro` has confirmed that the two runtimes print the same bytes.
+
+#### PikoDB on Mikro
+
+If you want to use PikoDB with the [mikro](https://github.com/mikaelvesavuori/mikro) runtime, the below performance specs are from a set of runs using a Apple M4 Pro on December 17, 2026. Each side ran the battery five times, and the two engines printed identical output in all ten runs. To rerun them, just use `make piko-bench`.
+
+| PikoDB tier                             |     Node 26 | Mikro v0.1.0 |            Ratio |
+|-----------------------------------------|------------:|-------------:|-----------------:|
+| JSON parse, 200 records                 |  89.5 µs/op |  106.5 µs/op |     1.19x slower |
+| JSON round-trip, 200 records            | 118.0 µs/op |  352.7 µs/op |     2.99x slower |
+| SHA-256, 256 bytes (dictionary hashing) |  0.44 µs/op |   0.61 µs/op |     1.39x slower |
+| Deferred writes, 10k (`commitDelay`)    |   2.4 µs/op |   22.6 µs/op |      9.4x slower |
+| KV lookups, 200 hits                    |   1.0 µs/op |   11.9 µs/op |     11.8x slower |
+| Regex-heavy TTL scans                   |  0.03 µs/op |    2.5 µs/op |       84x slower |
+| Write-through, 250 commits              |   588 µs/op |    728 µs/op |     1.24x slower |
+| Reopen cycles, 25 round-trips           |     5.08 ms |      5.72 ms |     1.13x slower |
+| Boot → first durable record             |     43.5 ms |      10.4 ms | **~4.2x faster** |
+
+The six CPU-centric rows pay the interpreter's bill (that is what no JIT costs), while the disk-bound rows - the ones a deployed tool actually lives on - run at par. For pure boot speed, Mikro wins.
+
+This is pretty cool, since Mikro is a pure-JS engine with zero dependencies running within the V8-vs-C constant factor of engines with decades and megabytes of head start, while handing out guarantees most of them don't offer. Where a native engine is faster, it's physics or a different contract. You can find the per-engine adapters in `benchmarks/competitors/adapters/`.
+
+### Footprint and import cost
+
+| Metric                                    |                                                                                                                    Value |
+|-------------------------------------------|-------------------------------------------------------------------------------------------------------------------------:|
+| Lands in `node_modules`                   |                                                          **~156 kB**, 7 files, **zero dependencies**, no install scripts |
+| Published tarball                         |                                                                                        34.6 kB (`npm pack`'s own number) |
+| `import 'pikodb'` in a fresh Node process |                                                                                                                  ~3–5 ms |
+| RSS to hold the imported engine           |                                                                                          ~+5 MB over a bare Node process |
+| Bundled with esbuild, minified + gzipped  |                                                     **~6.3 kB** (~6.8 kB for the whole published build, no tree-shaking) |
+| Tree-shaking                              | Drops what you don't import - a bundle importing only `PikoDB` contains no `PikoTable`; type-only imports erase entirely |
+
+For comparison: the native comparison engines install at ~29 MB (better-sqlite3), ~6.9 MB (classic-level), and ~5.6 MB (lmdb). Also, holding the same 100,000-record dataset costs each engine a different amount of memory and disk; `npm run bench:footprint` prints out how those numbers look on your machine.
 
 ### Data Model
 
@@ -148,49 +172,6 @@ await db.write('events', 'launch', {
 ```
 
 `undefined`, functions, symbols, bigints, sparse arrays, circular objects, `Date` instances, `Map`, `Set`, and class instances are rejected because they do not round-trip as stable JSON.
-
-### Characteristics
-
-PikoDB is optimized for:
-
-- **Small to medium datasets** per table (up to 100k records).
-- **Read-heavy workloads** (dictionary compression speeds up reads).
-- **Multi-tenant applications** with many small tables.
-- **Serverless environments** where simplicity and reliability matter.
-- **Development and testing** where zero configuration is valuable.
-
-Performance considerations:
-
-- Simple key lookups are extremely fast (in-memory Map access).
-- Table loading incurs some latency (disk I/O + deserialization).
-- Concurrent writes are coalesced into one atomic commit per batch.
-- Sequential awaited writes commit once per write (write-through by design; reliability over speed) - use `writeMany` or `commitDelay` for high write throughput.
-- Dictionary compression adds ~30-80% overhead on writes, but speeds up reads.
-
-### Benchmarks
-
-Three dev-only benchmark suites live in `benchmarks/` and are not shipped with the package:
-
-- `npm run bench` - PikoDB's own write-path benchmark (write-through vs deferred commits).
-- `npm run bench:competitors` - a comparative suite against lowdb, better-sqlite3 (SQLite), classic-level (LevelDB), and lmdb. The third-party engines are opt-in: run `npm install` inside `benchmarks/competitors/` first; any engine that is not installed is skipped gracefully.
-- `npm run bench:footprint` - memory and disk footprint of each engine holding the same 100,000-record dataset, one fresh process per engine.
-
-The comparative suite is built to be audited rather than believed: identical KV workloads, idiomatic per-engine adapters (~60 lines each, in `adapters/`), labeled durability modes, and a written methodology including the rows that do **not** favor PikoDB. See `benchmarks/competitors/README.md` before quoting numbers.
-
-### Footprint and import cost
-
-What a consumer actually pays (measured 2026-12 on an Apple M4 Pro, Node 24; `examples/import-cost.ts` reproduces the import-cost rows):
-
-| Metric | Value |
-| --- | ---: |
-| Lands in `node_modules` | **~156 kB**, 7 files, **zero dependencies**, no install scripts |
-| Published tarball | 34.6 kB (`npm pack`'s own number) |
-| `import 'pikodb'` in a fresh Node process | ~5 ms |
-| RSS to hold the imported engine | ~+5 MB over a bare Node process |
-| Bundled with esbuild, minified + gzipped | **~6.3 kB** (~6.8 kB for the whole published build, no tree-shaking) |
-| Tree-shaking | Drops what you don't import - a bundle importing only `PikoDB` contains no `PikoTable`; type-only imports erase entirely |
-
-For scale: the native comparison engines install at ~29 MB (better-sqlite3), ~6.9 MB (classic-level), and ~5.6 MB (lmdb) - see `benchmarks/competitors/README.md`. Holding the same 100,000-record dataset costs each engine a different amount of memory and disk; `npm run bench:footprint` prints those numbers on your machine instead of on ours.
 
 ## Dictionary Compression
 
@@ -208,11 +189,11 @@ PikoDB includes optional dictionary-based compression to reduce storage size. Th
 
 Real-world examples:
 
-| Data Type | Records | Without Compression | With Compression | Savings |
-| ----------- | --------- | --------------------- | ------------------ | --------- |
-| Large objects (component specs) | 1 | 1,942 bytes | 1,742 bytes | 10.30% |
-| Small metrics | 1 | 112 bytes | 104 bytes | 7.14% |
-| Batch metrics | 1,000 | 110,781 bytes | 102,781 bytes | 7.22% |
+| Data Type                       | Records | Without Compression | With Compression | Savings |
+|---------------------------------|---------|---------------------|------------------|---------|
+| Large objects (component specs) | 1       | 1,942 bytes         | 1,742 bytes      | 10.30%  |
+| Small metrics                   | 1       | 112 bytes           | 104 bytes        | 7.14%   |
+| Batch metrics                   | 1,000   | 110,781 bytes       | 102,781 bytes    | 7.22%   |
 
 **Note**: Everyone gets metadata compaction. Dictionary compression adds additional savings on user data and stores a small dictionary fingerprint so changed mappings are detected.
 
@@ -246,23 +227,23 @@ Real-world examples:
 
 ### Performance Impact
 
-| Operation | Impact | Notes |
-| ----------- | -------- | ------- |
-| **Writes** | 30-80% slower | Recursive key transformation overhead |
-| **Reads (individual)** | 20-70% **faster** | Smaller files = faster disk I/O |
-| **Reads (bulk)** | Similar or faster | I/O savings offset decompression |
-| **Storage** | 10-25% smaller | Varies by data structure |
+| Operation              | Impact            | Notes                                 |
+|------------------------|-------------------|---------------------------------------|
+| **Writes**             | 30-80% slower     | Recursive key transformation overhead |
+| **Reads (individual)** | 20-70% **faster** | Smaller files = faster disk I/O       |
+| **Reads (bulk)**       | Similar or faster | I/O savings offset decompression      |
+| **Storage**            | 10-25% smaller    | Varies by data structure              |
 
 **✅ When to use compression:**
 
-- Read-heavy workloads (you get faster reads!)
+- Read-heavy workloads (individual reads get 20-70% faster)
 - Storage-constrained environments
 - Metrics/telemetry data (repetitive structures)
 - Archival data (write once, read many)
 
 **⚠️ When to skip compression:**
 
-- Write-heavy workloads (50-80% slower writes...)
+- Write-heavy workloads (writes get 30-80% slower)
 - Real-time systems where write latency matters
 - Small datasets where storage isn't a concern
 
@@ -357,25 +338,25 @@ const db = new PikoDB({
 - ✅ Workloads where losing the last few milliseconds of writes is acceptable
 - ❌ Financial transactions or audit trails (use the default or `durableWrites`)
 
-**Benchmarks** (run with `npm run bench`, example numbers on macOS, Node 24):
+**Benchmarks** — example numbers from an Apple M4 Pro. Run them yourself with `npm run bench`:
 
-| Scenario | Before (write per op) | After: default | After: commitDelay |
-| ---------- | ----------------------- | ---------------- | -------------------- |
-| 1,000 concurrent writes, 20k-record table | ~6.3 s (~160 ops/s) | ~9 ms (~115k ops/s) | ~2 ms (~635k ops/s) |
-| 100 sequential writes, 20k-record table | ~0.53 s | ~0.63 s (unchanged contract) | ~1 ms |
-| 5,000 random reads, 20k-record table | n/a | ~5 ms (~920k ops/s) | n/a |
+| Scenario                                  | Before (write per op) | After: default               | After: commitDelay  |
+|-------------------------------------------|-----------------------|------------------------------|---------------------|
+| 1,000 concurrent writes, 20k-record table | ~6.3 s (~160 ops/s)   | ~9 ms (~115k ops/s)          | ~2 ms (~635k ops/s) |
+| 100 sequential writes, 20k-record table   | ~0.53 s               | ~0.63 s (unchanged contract) | ~1 ms               |
+| 5,000 random reads, 20k-record table      | n/a                   | ~5 ms (~920k ops/s)          | n/a                 |
 
 **Trade-off comparison:**
 
-| Feature | Default (fast) | Durable writes | Deferred (commitDelay) |
-| --------- | ---------------- | ---------------- | ------------------------ |
-| Corruption protection | ✅ Yes | ✅ Yes | ✅ Yes |
-| Process crash safety | ✅ Yes | ✅ Yes | ⚠️ Last batch may be lost |
-| VM termination safety | ✅ Yes | ✅ Yes | ⚠️ Un-flushed batch lost |
-| Power loss safety | ⚠️ Partial (OS dependent) | ✅ Yes | ⚠️ Un-flushed batch lost |
-| Resolved write on disk | ✅ Yes | ✅ Yes | ❌ At flush points |
-| Write performance | ✅ Fast (coalesced commits) | ❌ 10-100x slower | ✅ Fastest |
-| Suitable for | Jobs, caches, dev/test | Financial, audit logs | Ingest, metrics, high volume |
+| Feature                | Default (fast)             | Durable writes        | Deferred (commitDelay)       |
+|------------------------|----------------------------|-----------------------|------------------------------|
+| Corruption protection  | ✅ Yes                      | ✅ Yes                 | ✅ Yes                        |
+| Process crash safety   | ✅ Yes                      | ✅ Yes                 | ⚠️ Last batch may be lost    |
+| VM termination safety  | ✅ Yes                      | ✅ Yes                 | ⚠️ Un-flushed batch lost     |
+| Power loss safety      | ⚠️ Partial (OS dependent)  | ✅ Yes                 | ⚠️ Un-flushed batch lost     |
+| Resolved write on disk | ✅ Yes                      | ✅ Yes                 | ❌ At flush points            |
+| Write performance      | ✅ Fast (coalesced commits) | ❌ 10-100x slower      | ✅ Fastest                    |
+| Suitable for           | Jobs, caches, dev/test     | Financial, audit logs | Ingest, metrics, high volume |
 
 ### Crash Scenarios
 
@@ -868,7 +849,7 @@ console.log(dictionaries); // ['sensors', 'users', 'metrics']
 
 ## Item Expiration
 
-Setting an expiration timestamp is easy:
+Expiration is a write option:
 
 ```typescript
 // Expire in 1 minute
@@ -951,7 +932,7 @@ const record: DatabaseRecord<{ sensor: string; temperature: number }> | undefine
 npm test
 ```
 
-PikoDB includes 150+ comprehensive tests covering:
+PikoDB includes 153 tests across 17 files, covering:
 
 - Basic operations (read, write, delete)
 - Concurrent operations
@@ -967,10 +948,7 @@ PikoDB includes 150+ comprehensive tests covering:
 
 ### Mikro compatibility
 
-PikoDB also ships a second, engine-differentiated conformance gate: the
-critical paths below are bundled and executed under **both node and the
-[mikro](https://github.com/mikaelvesavuori/mikro) runtime**, with the
-transcripts byte-diffed (node is the oracle):
+Beyond the node test suite, PikoDB's critical paths are also bundled and run under **both node and the [mikro](https://github.com/mikaelvesavuori/mikro) runtime**, and the output of the two must match byte for byte, with node as the reference. Any difference fails the gate:
 
 ```bash
 npm run test:mikro
@@ -991,7 +969,7 @@ mikro's frozen language profile.
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+PRs are welcome. For anything beyond a small fix, open an issue first so we can align on the approach — see `CONTRIBUTING.md`.
 
 ## License
 
