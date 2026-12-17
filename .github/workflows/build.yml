@@ -13,12 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
 
       - name: Install dependencies
         run: npm install
@@ -28,3 +28,63 @@ jobs:
 
       - name: Test
         run: npm test
+
+  # The mikro conformance twin: the pikodb bundle runs under both node and
+  # the mikro runtime and the transcripts must match byte-for-byte.
+  # mikro is a private repo, so this job needs a fine-grained PAT with
+  # contents:read on mikaelvesavuori/mikro saved as the MIKRO_TOKEN secret.
+  # Without it the job skips loudly (with a warning) instead of failing.
+  mikro:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Preflight (is MIKRO_TOKEN configured?)
+        id: preflight
+        env:
+          MIKRO_TOKEN: ${{ secrets.MIKRO_TOKEN }}
+        run: |
+          if [ -z "$MIKRO_TOKEN" ]; then
+            echo "token=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "token=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout pikodb
+        uses: actions/checkout@v7
+        with:
+          path: pikodb
+
+      - name: Checkout mikro
+        if: steps.preflight.outputs.token == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: mikaelvesavuori/mikro
+          token: ${{ secrets.MIKRO_TOKEN }}
+          path: mikro
+
+      - name: Build mikro
+        if: steps.preflight.outputs.token == 'true'
+        run: make -C mikro
+
+      - name: Setup Node.js
+        if: steps.preflight.outputs.token == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Install dependencies
+        if: steps.preflight.outputs.token == 'true'
+        working-directory: pikodb
+        run: npm install
+
+      - name: Mikro conformance twin
+        if: steps.preflight.outputs.token == 'true'
+        working-directory: pikodb
+        env:
+          MIKRO_BIN: ${{ github.workspace }}/mikro/build/mikro
+        run: npm run test:mikro
+
+      - name: Mikro twin skipped
+        if: steps.preflight.outputs.token != 'true'
+        run: |
+          echo "::warning::MIKRO_TOKEN secret not set — skipped the mikro conformance twin."
+          echo "Create a fine-grained PAT with contents:read on mikaelvesavuori/mikro to enable it."

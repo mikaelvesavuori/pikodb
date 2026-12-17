@@ -1,7 +1,7 @@
 {
   "name": "pikodb",
   "description": "PikoDB is a reliable, simple, fast, no-frills key-value database",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "author": "Mikael Vesavuori",
   "license": "MIT",
   "repository": {
@@ -17,8 +17,10 @@
     "!/lib/**/*.map",
     "!/tests"
   ],
+  "types": "./lib/index.d.ts",
   "exports": {
     ".": {
+      "types": "./lib/index.d.ts",
       "require": "./lib/index.js",
       "import": "./lib/index.mjs"
     }
@@ -26,20 +28,28 @@
   "scripts": {
     "start": "npx tsx src/index.ts",
     "test": "npx vitest run --coverage",
-    "build": "npm run clean && tsup src --format esm,cjs --dts && mv dist lib",
+    "test:mikro": "node tests/mikro/twin.mjs",
+    "bench": "tsx benchmarks/write-path.ts",
+    "bench:competitors": "tsx benchmarks/competitors/suite.ts",
+    "bench:footprint": "tsx benchmarks/competitors/footprint.ts",
+    "build": "npm run clean && tsup src/index.ts --format esm,cjs --dts --out-dir lib",
     "lint": "npx @biomejs/biome check --write ./src ./tests",
-    "clean": "rm -rf test-db-*",
+    "clean": "rm -rf dist lib test-db-*",
     "prepare": "husky"
   },
   "devDependencies": {
-    "@biomejs/biome": "2",
-    "@types/node": "24",
-    "@vitest/coverage-v8": "4",
-    "esbuild": "0",
-    "husky": "9",
-    "tsx": "4",
-    "tsup": "8",
-    "typescript": "5",
-    "vitest": "4"
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "^5.1.2",
+    "esbuild": "^0.28.2",
+    "husky": "^9.1.7",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true
   }
 }
