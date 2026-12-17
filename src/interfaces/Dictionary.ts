@@ -1,60 +1,12 @@
-/** biome-ignore-all lint/style/noNonNullAssertion: OK */
+import { createHash } from 'node:crypto';
 
 /**
  * @description Dictionary for compressing/decompressing object keys in database records.
- * Provide either deflate (long → short) or inflate (short → long) mapping.
+ * Provide either deflate (long to short) or inflate (short to long) mapping.
  * The inverse will be auto-generated.
- *
- * Important:
- * - Compression is RECURSIVE - works at all nesting levels
- * - Arrays are preserved, objects inside arrays are compressed
- * - Keys not in dictionary are preserved unchanged
- * - Choose compressed keys that don't exist in your data to avoid collisions
- *
- * @example
- * // Provide deflate mapping (long → short)
- * const dictionary: Dictionary = {
- *   deflate: {
- *     sensor: 's',
- *     temperature: 't',
- *     humidity: 'h',
- *     timestamp: 'ts',
- *     metadata: 'm'
- *   }
- * };
- * // Inverse inflate mapping is auto-generated!
- *
- * @example
- * // Or provide inflate mapping (short → long)
- * const dictionary: Dictionary = {
- *   inflate: {
- *     s: 'sensor',
- *     t: 'temperature',
- *     h: 'humidity',
- *     ts: 'timestamp',
- *     m: 'metadata'
- *   }
- * };
- * // Inverse deflate mapping is auto-generated!
- *
- * @example
- * Works recursively on nested objects
- * With dictionary: { metadata: 'm', location: 'l' }
- * Input:  { metadata: { location: 'warehouse' } }
- * On disk: { m: { l: 'warehouse' } }
- * Output: { metadata: { location: 'warehouse' } } // Transparent!
  */
 export interface Dictionary {
-  /**
-   * Map of long keys to short keys for compression.
-   * Example: { "sensor": "s", "identity": "i" }
-   */
   deflate?: Record<string, string>;
-
-  /**
-   * Map of short keys to long keys for decompression.
-   * Example: { "s": "sensor", "i": "identity" }
-   */
   inflate?: Record<string, string>;
 }
 
@@ -64,11 +16,12 @@ export interface Dictionary {
 export interface ProcessedDictionary {
   deflate: Record<string, string>;
   inflate: Record<string, string>;
+  hash: string;
 }
 
 /**
  * @description Process a dictionary by generating the missing inverse mapping.
- * Throws if neither deflate nor inflate is provided, or if both are provided.
+ * Throws if the mapping is ambiguous or lossy.
  */
 export function processDictionary(dict: Dictionary): ProcessedDictionary {
   if (!dict.deflate && !dict.inflate) {
@@ -83,23 +36,84 @@ export function processDictionary(dict: Dictionary): ProcessedDictionary {
     );
   }
 
-  if (dict.deflate) {
-    return {
-      deflate: dict.deflate,
-      inflate: invertMapping(dict.deflate)
-    };
-  }
+  const deflate = dict.deflate
+    ? validateMapping(dict.deflate, 'deflate')
+    : invertMapping(validateMapping(dict.inflate ?? {}, 'inflate'));
 
-  // dict.inflate exists
+  const inflate = dict.inflate
+    ? validateMapping(dict.inflate, 'inflate')
+    : invertMapping(deflate);
+
   return {
-    deflate: invertMapping(dict.inflate!),
-    inflate: dict.inflate!
+    deflate,
+    inflate,
+    hash: hashMapping(deflate)
   };
 }
 
 /**
- * @description Invert a mapping object (swap keys and values).
+ * @description Transform a value by mapping its keys according to the dictionary.
+ * Recursively handles nested objects and arrays and rejects key collisions.
  */
+export function transformValue(
+  value: any,
+  mapping: Record<string, string>
+): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== 'object') return value;
+
+  if (Array.isArray(value))
+    return value.map((item) => transformValue(item, mapping));
+
+  const transformed: any = {};
+
+  for (const [key, val] of Object.entries(value)) {
+    const newKey = mapping[key] || key;
+
+    if (Object.hasOwn(transformed, newKey)) {
+      throw new Error(
+        `Dictionary key collision: "${key}" maps to existing key "${newKey}"`
+      );
+    }
+
+    transformed[newKey] = transformValue(val, mapping);
+  }
+
+  return transformed;
+}
+
+function validateMapping(
+  mapping: Record<string, string>,
+  mappingName: string
+): Record<string, string> {
+  const validated: Record<string, string> = {};
+  const values = new Set<string>();
+
+  for (const [key, value] of Object.entries(mapping)) {
+    if (!key || typeof key !== 'string')
+      throw new Error(
+        `Dictionary ${mappingName} keys must be non-empty strings`
+      );
+
+    if (!value || typeof value !== 'string') {
+      throw new Error(
+        `Dictionary ${mappingName} values must be non-empty strings`
+      );
+    }
+
+    if (values.has(value)) {
+      throw new Error(
+        `Dictionary ${mappingName} value "${value}" is used more than once`
+      );
+    }
+
+    values.add(value);
+    validated[key] = value;
+  }
+
+  return validated;
+}
+
 function invertMapping(
   mapping: Record<string, string>
 ): Record<string, string> {
@@ -110,26 +124,13 @@ function invertMapping(
   return inverted;
 }
 
-/**
- * @description Transform a value by mapping its keys according to the dictionary.
- * Recursively handles nested objects and arrays.
- */
-export function transformValue(
-  value: any,
-  mapping: Record<string, string>
-): any {
-  if (value === null || value === undefined) return value;
+function hashMapping(mapping: Record<string, string>): string {
+  const ordered = Object.keys(mapping)
+    .sort()
+    .map((key) => [key, mapping[key]]);
 
-  if (typeof value !== 'object') return value;
-
-  if (Array.isArray(value))
-    return value.map((item) => transformValue(item, mapping));
-
-  const transformed: any = {};
-  for (const [key, val] of Object.entries(value)) {
-    const newKey = mapping[key] || key;
-    transformed[newKey] = transformValue(val, mapping);
-  }
-
-  return transformed;
+  return createHash('sha256')
+    .update(JSON.stringify(ordered))
+    .digest('hex')
+    .slice(0, 16);
 }

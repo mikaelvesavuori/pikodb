@@ -6,18 +6,21 @@
 
 ---
 
-- **Ultra-minimal footprint** at only ~2.5KB gzipped
-- **Immediate disk persistence** with atomic writes - no data loss
+- **Ultra-light footprint** with zero runtime dependencies
+- **Group commits** - atomic, ordered table commits with concurrent writes coalesced into one disk write
+- **Write-through by default** - every resolved write is on disk; opt into deferred commits with `commitDelay`
 - **Zero configuration** - works out of the box
 - **Multiple named dictionaries** - flexible compression for different data types
-- **Dynamic dictionary management** - add/remove dictionaries at runtime
-- **Full data type support** - store any JSON-serializable data
+- **Strict JSON storage** - values read back exactly as they persist
 - **Item versioning** - automatic version tracking
 - **Item expiration** - automatic cleanup of expired records
-- **Concurrent operation safety** - handles parallel reads/writes
+- **Concurrent operation safety** - serializes table writes and guards database directories with a lock file
+- **Batch and atomic helpers** - `writeMany`, `deleteMany`, `update`, and `compareAndSwap`
+- **Convenient table helpers** - typed table handles, keys, values, entries, async iteration, export/import, and stats
 - **Simple architecture** - memory + disk, that's it
 - **High test coverage** - lots of tests ensuring reliability
-- **Zero dependencies** - pure Node.js implementation
+
+**The pitch:** you don't pay much for the guarantees. PikoDB is a pure-JavaScript, zero-dependency engine that serves flat ~600,000+ isolated reads per second (tables can grow to 100,000 records without reads slowing down), commits a burst of concurrent writes in one atomic write, and restarts from a 100,000-record table in about 75 ms with no recovery code, because there is nothing to recover — a table file is always either the complete old state or the complete new one. Every durability guarantee is written down, benchmarked, and reproducible with `npm run bench` and `npm run bench:competitors`. The whole engine is ~35 kB published (~156 kB installed, zero dependencies, 6.8 kB minified + gzipped), there is nothing native that can break on a Node or OS upgrade, and the storage engine is small enough to read in an afternoon — we think you should.
 
 ## Installation
 
@@ -51,6 +54,16 @@ console.log(user); // { name: 'Alice', email: 'alice@example.com', age: 30 }
 const allUsers = await db.get('users');
 console.log(allUsers); // [['user1', {...}]]
 
+// Atomic update
+await db.update('users', 'user1', (user = {
+  name: 'Alice',
+  email: 'alice@example.com',
+  age: 0
+}) => ({
+  ...user,
+  age: user.age + 1
+}));
+
 // Delete a value
 await db.delete('users', 'user1');
 
@@ -64,42 +77,77 @@ await db.close();
 
 PikoDB is built on three architectural pillars: **reliability**, **simplicity**, and **performance**.
 
-- **Reliability**: Immediate disk persistence with atomic writes means zero data loss. Every write operation is guaranteed to be safely stored before returning.
+- **Reliability**: Completed writes are committed to disk in table order. Failed writes are not published to memory (memory and, best effort, the table file are rolled back), and corrupt known table files are quarantined instead of silently overwritten.
 - **Simplicity**: No WAL files, no checkpoint complexity, no buffer races. The architecture is straightforward: memory + disk.
-- **Performance**: Fast in-memory reads with efficient disk I/O. Optional dictionary compression reduces storage by 10-25%.
+- **Performance**: Fast in-memory reads with efficient disk I/O. Concurrent writes are coalesced into a single atomic commit per batch, so 1,000 concurrent writes to a 20,000-record table cost one serialize + one file write instead of 1,000. Optional dictionary compression and batch writes reduce storage and write amplification further.
 
 ### Why PikoDB?
 
-Traditional databases often use Write-Ahead Logs (WAL) and complex checkpointing mechanisms. This adds:
+Because the recovery chapter of most database manuals shouldn't exist. PikoDB's persistence model has no write-ahead log to replay, no checkpoints to time, no compaction to tune, and no recovery code path to audit. A table file is either the complete old state or the complete new state — always, by construction of the atomic rename. If the process dies mid-write, the next `start()` loads the last completed snapshot. That is the entire crash story, and it fits in a sentence.
 
-- Buffer race conditions
-- Checkpoint timing issues
-- Data loss scenarios if crashes occur between writes
-- Complexity in recovery procedures
+**Group commit**. Every write operation:
 
-PikoDB eliminates these by using **immediate atomic writes**. Every write operation:
-
-1. Updates the in-memory data structure
-2. Atomically writes to disk using a temp file + rename strategy
-3. Returns only after data is safely persisted
+1. Waits for earlier operations on the same table
+2. Updates the in-memory table and marks it dirty
+3. Coalesces with all other pending writes on the table into one batch
+4. Atomically writes the batch to disk using a temp file + rename strategy
+5. Resolves only after the commit covering its mutation has landed on disk
 
 This means:
 
-- ✅ No corruption possible - atomic rename guarantees consistency
-- ✅ No recovery needed - database is always in valid state
-- ✅ Simpler codebase - easier to understand and maintain
-- ✅ Predictable behavior - writes complete before returning
+- No partial table files from process crashes
+- No stale snapshot overwrites from concurrent writes
+- No failed-write values leaking into memory
+- Concurrent writes share one atomic commit instead of paying per-write serialization
+- Predictable behavior - completed writes are visible and persisted in order
 
-**Note**: By default, writes are atomic but may remain in OS cache briefly. For guaranteed durability against power loss, enable `durableWrites` (see Durability & Crash Safety below).
+**Note**: By default, writes are atomic but may remain in OS cache briefly. For guaranteed durability against power loss, enable `durableWrites` (see Durability & Crash Safety below). For maximum write throughput with durability at flush points instead of per-write, set `commitDelay` (see Deferred Commits below).
+
+### The scoreboard
+
+PikoDB ships a comparative benchmark suite against lowdb, better-sqlite3 (SQLite), classic-level (LevelDB), and lmdb (LMDB), because a vendor benchmark you can't run yourself is marketing, not evidence. From a typical run of `npm run bench:competitors` (methodology and caveats: `benchmarks/competitors/README.md`):
+
+- **Reads hold ~600,000–750,000 ops/s flat** from 1,000 to 100,000 records, with every returned value a deep clone so caller mutations can never corrupt the database. Table growth doesn't slow reads down: hash-map lookups stay O(1) while tree-structured engines sag as they deepen. At 100,000 records, PikoDB reads measure ahead of better-sqlite3's.
+- **With durability contracts matched, everyone waits on the same disk.** In fsync-per-commit mode, PikoDB's write throughput lands in the same room as SQLite's `synchronous=FULL`.
+- **1,000 concurrent writes to a 20,000-record table commit in ~9 ms** — one serialized batch, one atomic file write.
+- **Cold restart from 100,000 records: ~75 ms**, parsing one snapshot. No log replay, because there is no log.
+
+That's a pure-JS engine with zero dependencies sitting within the V8-vs-C constant factor of engines with decades and megabytes of head start, while handing out guarantees most of them don't offer at any size. Where a native engine is faster, that's physics or a different contract — not magic, and never a mystery.
+
+### What PikoDB is not
+
+No-bullshit marketing means this section exists:
+
+- **Not the raw write-throughput leader at scale.** SQLite and LevelDB will ingest harder. If a single table takes millions of hot writes, use them — without flinching, that's what they're for. PikoDB's sequential awaited writes are O(table) per commit by design; `writeMany` and `commitDelay` are the high-throughput paths.
+- **Not a range-query engine.** Keys iterate in insertion order; there are no cursors or ordered scans. LevelDB, LMDB, and SQLite own that.
+- **Not a multi-key transaction engine.** The atomicity unit is the table — everything within a table is serialized and atomic, and nothing spans tables.
+- **Not SQL, and never will be.**
+
+The niche PikoDB claims: zero-install Node environments where a native build is a deployment liability (serverless, edge-adjacent, lean containers, Electron), dev tools, small-to-medium services, caches with explicit contracts, and any state a human should be able to inspect with `cat`. If you need to trust your storage layer completely without becoming a database engineer, this is the database that fits in your head.
 
 ### Implementation Details
 
 - A **database** is just a directory containing files (tables).
-- Each **table** is a binary file stored on disk.
+- Each **table** is a JSON file stored on disk with a small PikoDB format marker.
+- The database directory has a manifest and lock file managed by PikoDB.
 - Tables are loaded into memory as JavaScript `Map` objects for fast access.
 - All write operations use **atomic writes** (temp file → rename).
 - Records include automatic versioning and optional expiration timestamps.
 - Optional **dictionary compression** reduces storage size by mapping long keys to short keys.
+
+### Data Model
+
+PikoDB stores strict JSON data: strings, finite numbers, booleans, null, arrays, and plain objects. Values are cloned on write and read, so mutating your original object or a returned object does not mutate the database.
+
+Use ISO strings for dates:
+
+```typescript
+await db.write('events', 'launch', {
+  at: new Date().toISOString()
+});
+```
+
+`undefined`, functions, symbols, bigints, sparse arrays, circular objects, `Date` instances, `Map`, `Set`, and class instances are rejected because they do not round-trip as stable JSON.
 
 ### Characteristics
 
@@ -115,31 +163,58 @@ Performance considerations:
 
 - Simple key lookups are extremely fast (in-memory Map access).
 - Table loading incurs some latency (disk I/O + deserialization).
-- Write operations are synchronous by design (reliability over speed).
+- Concurrent writes are coalesced into one atomic commit per batch.
+- Sequential awaited writes commit once per write (write-through by design; reliability over speed) - use `writeMany` or `commitDelay` for high write throughput.
 - Dictionary compression adds ~30-80% overhead on writes, but speeds up reads.
+
+### Benchmarks
+
+Three dev-only benchmark suites live in `benchmarks/` and are not shipped with the package:
+
+- `npm run bench` - PikoDB's own write-path benchmark (write-through vs deferred commits).
+- `npm run bench:competitors` - a comparative suite against lowdb, better-sqlite3 (SQLite), classic-level (LevelDB), and lmdb. The third-party engines are opt-in: run `npm install` inside `benchmarks/competitors/` first; any engine that is not installed is skipped gracefully.
+- `npm run bench:footprint` - memory and disk footprint of each engine holding the same 100,000-record dataset, one fresh process per engine.
+
+The comparative suite is built to be audited rather than believed: identical KV workloads, idiomatic per-engine adapters (~60 lines each, in `adapters/`), labeled durability modes, and a written methodology including the rows that do **not** favor PikoDB. See `benchmarks/competitors/README.md` before quoting numbers.
+
+### Footprint and import cost
+
+What a consumer actually pays (measured 2026-12 on an Apple M4 Pro, Node 24; `examples/import-cost.ts` reproduces the import-cost rows):
+
+| Metric | Value |
+| --- | ---: |
+| Lands in `node_modules` | **~156 kB**, 7 files, **zero dependencies**, no install scripts |
+| Published tarball | 34.6 kB (`npm pack`'s own number) |
+| `import 'pikodb'` in a fresh Node process | ~5 ms |
+| RSS to hold the imported engine | ~+5 MB over a bare Node process |
+| Bundled with esbuild, minified + gzipped | **~6.3 kB** (~6.8 kB for the whole published build, no tree-shaking) |
+| Tree-shaking | Drops what you don't import - a bundle importing only `PikoDB` contains no `PikoTable`; type-only imports erase entirely |
+
+For scale: the native comparison engines install at ~29 MB (better-sqlite3), ~6.9 MB (classic-level), and ~5.6 MB (lmdb) - see `benchmarks/competitors/README.md`. Holding the same 100,000-record dataset costs each engine a different amount of memory and disk; `npm run bench:footprint` prints those numbers on your machine instead of on ours.
 
 ## Dictionary Compression
 
 PikoDB includes optional dictionary-based compression to reduce storage size. This feature:
 
-- **Always compresses metadata** (value, version, timestamp, expiration, dictionaryName) - saves ~27 bytes per record.
+- **Compacts metadata** (`value`, `version`, `timestamp`, `expiration`, `dictionaryName`) on disk.
 - **Optionally compresses user data** if you provide a dictionary.
 - **Supports multiple named dictionaries** for different data types.
 - **Works recursively** on nested objects and arrays.
 - **Transparent** - you always read/write with original keys.
 - **Auto-generates inverse mapping** - provide deflate OR inflate, not both.
+- **Detects unsafe mappings** - duplicate mappings and runtime key collisions fail instead of losing fields.
 
 ### Compression Savings
 
 Real-world examples:
 
 | Data Type | Records | Without Compression | With Compression | Savings |
-|-----------|---------|---------------------|------------------|---------|
+| ----------- | --------- | --------------------- | ------------------ | --------- |
 | Large objects (component specs) | 1 | 1,942 bytes | 1,742 bytes | 10.30% |
 | Small metrics | 1 | 112 bytes | 104 bytes | 7.14% |
 | Batch metrics | 1,000 | 110,781 bytes | 102,781 bytes | 7.22% |
 
-**Note**: Everyone gets metadata compression for free (~27 bytes per record). Dictionary compression adds additional savings on user data.
+**Note**: Everyone gets metadata compaction. Dictionary compression adds additional savings on user data and stores a small dictionary fingerprint so changed mappings are detected.
 
 ### Compression Best Practices
 
@@ -172,7 +247,7 @@ Real-world examples:
 ### Performance Impact
 
 | Operation | Impact | Notes |
-|-----------|--------|-------|
+| ----------- | -------- | ------- |
 | **Writes** | 30-80% slower | Recursive key transformation overhead |
 | **Reads (individual)** | 20-70% **faster** | Smaller files = faster disk I/O |
 | **Reads (bulk)** | Similar or faster | I/O savings offset decompression |
@@ -234,6 +309,8 @@ const db = new PikoDB({
 3. Atomically renames temp file to final file
 4. Forces directory entry to disk (when supported)
 
+With group commit, the fsync is paid once per coalesced batch instead of once per write, so `durableWrites` also benefits from batching.
+
 **Safety guarantees:**
 
 - ✅ **Maximum durability** - survives power loss
@@ -248,16 +325,57 @@ const db = new PikoDB({
 - ✅ Medical records
 - ✅ Any data that cannot be recreated
 
+### Deferred Commits (commitDelay)
+
+For maximum write throughput, opt into durable-at-flush-points semantics instead of durable-per-write:
+
+```typescript
+const db = new PikoDB({
+  databaseDirectory: './data',
+  commitDelay: 10 // Flush pending batches at most every 10 ms
+});
+```
+
+**How it works:**
+
+1. Writes update the in-memory table immediately and resolve right away
+2. A debounced timer flushes all dirty tables in batches
+3. `flush()` and `close()` force outstanding batches to disk
+4. A per-write `{ durable: true }` option forces an immediate commit for that write
+
+**Contract - read this before enabling:**
+
+- Reads always see the latest written values (memory is the source of truth).
+- A write that resolved as `true` is **not yet guaranteed to be on disk**; it becomes durable at the next flush point, at most `commitDelay` milliseconds later.
+- A crash may lose the last un-flushed batch - never a partial or corrupt one, because each flush is still a single atomic write.
+- Flush errors revert memory to the last durable state and surface on the next operation against the affected table.
+- The flush timer does not keep the process alive: call `close()` or `flush()` before exiting, or the trailing batch is lost.
+
+**When to use:**
+
+- ✅ High-volume write workloads (ingest pipelines, metrics, caching)
+- ✅ Workloads where losing the last few milliseconds of writes is acceptable
+- ❌ Financial transactions or audit trails (use the default or `durableWrites`)
+
+**Benchmarks** (run with `npm run bench`, example numbers on macOS, Node 24):
+
+| Scenario | Before (write per op) | After: default | After: commitDelay |
+| ---------- | ----------------------- | ---------------- | -------------------- |
+| 1,000 concurrent writes, 20k-record table | ~6.3 s (~160 ops/s) | ~9 ms (~115k ops/s) | ~2 ms (~635k ops/s) |
+| 100 sequential writes, 20k-record table | ~0.53 s | ~0.63 s (unchanged contract) | ~1 ms |
+| 5,000 random reads, 20k-record table | n/a | ~5 ms (~920k ops/s) | n/a |
+
 **Trade-off comparison:**
 
-| Feature | Default (fast) | Durable writes |
-|---------|----------------|----------------|
-| Corruption protection | ✅ Yes | ✅ Yes |
-| Process crash safety | ✅ Yes | ✅ Yes |
-| VM termination safety | ✅ Yes | ✅ Yes |
-| Power loss safety | ⚠️ Partial (OS dependent) | ✅ Yes |
-| Write performance | ✅ Fast | ❌ 10-100x slower |
-| Suitable for | Jobs, caches, dev/test | Financial, audit logs |
+| Feature | Default (fast) | Durable writes | Deferred (commitDelay) |
+| --------- | ---------------- | ---------------- | ------------------------ |
+| Corruption protection | ✅ Yes | ✅ Yes | ✅ Yes |
+| Process crash safety | ✅ Yes | ✅ Yes | ⚠️ Last batch may be lost |
+| VM termination safety | ✅ Yes | ✅ Yes | ⚠️ Un-flushed batch lost |
+| Power loss safety | ⚠️ Partial (OS dependent) | ✅ Yes | ⚠️ Un-flushed batch lost |
+| Resolved write on disk | ✅ Yes | ✅ Yes | ❌ At flush points |
+| Write performance | ✅ Fast (coalesced commits) | ❌ 10-100x slower | ✅ Fastest |
+| Suitable for | Jobs, caches, dev/test | Financial, audit logs | Ingest, metrics, high volume |
 
 ### Crash Scenarios
 
@@ -293,6 +411,7 @@ new PikoDB(options: DatabaseOptions)
 - `databaseDirectory`: Path to database directory (required)
 - `dictionaries`: Optional object containing named dictionaries for compression (optional)
 - `durableWrites`: Enable durable writes for maximum durability (optional, default: false)
+- `commitDelay`: Debounce window in milliseconds for deferred commits (optional, default: 0 = write-through). With `commitDelay` set, writes resolve immediately and are committed to disk in batches at most this many milliseconds apart; see Deferred Commits above.
 
 **Examples:**
 
@@ -315,6 +434,12 @@ const db = new PikoDB({
 const db = new PikoDB({
   databaseDirectory: './data',
   durableWrites: true  // Slower writes, but survives power loss
+});
+
+// With deferred commits for maximum write throughput
+const db = new PikoDB({
+  databaseDirectory: './data',
+  commitDelay: 10 // Durability at flush points instead of per-write
 });
 
 // All options combined
@@ -343,14 +468,14 @@ await db.start(); // Loads existing tables from disk
 
 ### write()
 
-Write a key-value pair to a table with immediate disk persistence.
+Write a key-value pair to a table. The promise resolves once the write (plus any concurrently pending writes on the same table) is committed atomically to disk - unless `commitDelay` is set, in which case it resolves immediately and becomes durable at the next flush point.
 
 ```typescript
 await db.write(
   tableName: string,
   key: string,
   value: any,
-  expirationTimestamp?: number,
+  expirationOrOptions?: number | WriteOptions,
   dictionaryName?: string
 ): Promise<boolean>
 ```
@@ -359,8 +484,8 @@ await db.write(
 
 - `tableName`: The table to write to
 - `key`: The key to store the value under
-- `value`: The value to store (any JSON-serializable data)
-- `expirationTimestamp`: Optional expiration timestamp in milliseconds
+- `value`: The value to store (strict JSON data)
+- `expirationOrOptions`: Optional expiration timestamp, or `{ expirationTimestamp, ttl, dictionaryName, durable }`
 - `dictionaryName`: Optional dictionary name to use for compression
 
 **Returns:** `true` if write succeeded, `false` otherwise
@@ -374,6 +499,9 @@ await db.write('users', 'user1', { name: 'Alice', age: 30 });
 // Write with expiration (1 hour from now)
 const oneHour = Date.now() + (60 * 60 * 1000);
 await db.write('sessions', 'session123', { userId: 'user1' }, oneHour);
+
+// Write with a TTL
+await db.write('cache', 'homepage', { html: '...' }, { ttl: '5m' });
 
 // Write with specific dictionary
 await db.write('sensors', 'sensor1', {
@@ -426,7 +554,7 @@ const expired = await db.get('sessions', 'old-session'); // undefined (if expire
 
 ### delete()
 
-Delete a key from a table with immediate disk persistence.
+Delete a key from a table. The promise resolves once the deletion (plus any concurrently pending writes on the same table) is committed atomically to disk - unless `commitDelay` is set.
 
 ```typescript
 await db.delete(tableName: string, key: string): Promise<boolean>
@@ -448,6 +576,75 @@ console.log(deleted); // true if existed, false otherwise
 
 // Deleting an expired key returns false
 await db.delete('sessions', 'expired-session'); // false
+```
+
+### writeMany()
+
+Write many records to one table in a single coalesced atomic commit.
+
+```typescript
+await db.writeMany('users', [
+  { key: 'user1', value: { name: 'Alice' } },
+  { key: 'user2', value: { name: 'Bob' }, ttl: '1h' }
+]);
+```
+
+### deleteMany()
+
+Delete many keys from one table in a single coalesced atomic commit.
+
+```typescript
+const deleted = await db.deleteMany('users', ['user1', 'user2']);
+```
+
+### update()
+
+Atomically read, transform, and write one key.
+
+```typescript
+await db.update('counters', 'visits', (current = { count: 0 }) => ({
+  count: current.count + 1
+}));
+```
+
+### compareAndSwap()
+
+Write a value only when the current value matches what you expect.
+
+```typescript
+const changed = await db.compareAndSwap(
+  'settings',
+  'theme',
+  { value: 'light' },
+  { value: 'dark' }
+);
+```
+
+### getRecord(), has(), keys(), values(), entries()
+
+Convenience helpers for common table workflows:
+
+```typescript
+const exists = await db.has('users', 'user1');
+const record = await db.getRecord('users', 'user1'); // includes version/timestamp
+const keys = await db.keys('users');
+const values = await db.values('users');
+const entries = await db.entries('users');
+```
+
+### table()
+
+Create a typed table handle when you work with the same table repeatedly.
+
+```typescript
+const users = db.table<{ name: string; age: number }>('users');
+
+await users.write('user1', { name: 'Alice', age: 30 });
+const alice = await users.get('user1');
+
+for await (const [id, user] of users) {
+  console.log(id, user.name);
+}
 ```
 
 ### getTableSize()
@@ -474,7 +671,7 @@ const size = await db.getTableSize('users'); // 2
 
 ### listTables()
 
-List all table names currently in memory.
+List all known table names from the manifest/current process state.
 
 ```typescript
 db.listTables(): string[]
@@ -551,29 +748,27 @@ console.log(`Removed ${totalRemoved} expired records total`);
 
 ### flush()
 
-Force persistence of all in-memory tables to disk.
+Force persistence of all pending changes to disk. In write-through mode there are normally no pending changes; with `commitDelay` it commits the outstanding batch immediately, ahead of the debounce timer.
 
 ```typescript
 await db.flush(): Promise<void>
 ```
 
-**Note:** Write operations already persist immediately. Use this only if needed.
-
 **Example:**
 
 ```typescript
-await db.flush(); // Manually flush all tables to disk
+await db.flush(); // Commit all dirty tables to disk now
 ```
 
 ### close()
 
-Close the database by flushing all data to disk.
+Close the database by flushing all pending data to disk and releasing the directory lock.
 
 ```typescript
 await db.close(): Promise<void>
 ```
 
-**Always call this before your application exits to ensure data persistence.**
+Writes are committed before they resolve by default, but `close()` is required to flush deferred (`commitDelay`) batches and to release the lock so other processes can open the database.
 
 **Example:**
 
@@ -582,6 +777,20 @@ const db = new PikoDB({ databaseDirectory: './data' });
 await db.start();
 // ... use the database ...
 await db.close(); // Always close when done
+```
+
+### exportData(), importData(), stats()
+
+Export/import is useful for backups, fixtures, and migrations.
+
+```typescript
+const snapshot = await db.exportData();
+
+const restored = new PikoDB({ databaseDirectory: './restored-data' });
+await restored.importData(snapshot);
+
+const stats = await restored.stats();
+console.log(stats); // { tables: 1, records: 2, dictionaries: 0 }
 ```
 
 ### addDictionary()
@@ -597,7 +806,7 @@ db.addDictionary(name: string, dictionary: Dictionary): void
 - `name`: The name to identify this dictionary
 - `dictionary`: The dictionary configuration (provide either deflate or inflate)
 
-**Throws:** If a dictionary with the same name already exists
+**Throws:** If a dictionary with the same name already exists with a different mapping. Dictionary names are intentionally immutable so older records cannot be decoded with a new mapping.
 
 **Example:**
 
@@ -630,7 +839,9 @@ db.removeDictionary(name: string): boolean
 
 - `name`: The name of the dictionary to remove
 
-**Returns:** `true` if dictionary was removed, `false` if it didn't exist
+**Returns:** `true` if dictionary was removed, `false` if it didn't exist.
+
+**Throws:** If loaded records still reference the dictionary.
 
 **Example:**
 
@@ -708,19 +919,23 @@ Versioning is automatic and handled internally. Every update increments the vers
 PikoDB is written in TypeScript and includes full type definitions:
 
 ```typescript
-import { PikoDB, DatabaseOptions, DatabaseRecord, Dictionary } from 'pikodb';
+import { PikoDB, type DatabaseOptions, type DatabaseRecord, type Dictionary } from 'pikodb';
 
 const options: DatabaseOptions = {
   databaseDirectory: './data',
-  dictionary: {
-    deflate: {
-      sensor: 's',
-      temperature: 't'
+  dictionaries: {
+    metrics: {
+      deflate: {
+        sensor: 's',
+        temperature: 't'
+      }
     }
   }
 };
 
 const db = new PikoDB(options);
+const record: DatabaseRecord<{ sensor: string; temperature: number }> | undefined =
+  await db.getRecord('metrics', 'reading1');
 ```
 
 **Available Types:**
@@ -736,16 +951,43 @@ const db = new PikoDB(options);
 npm test
 ```
 
-PikoDB includes 120+ comprehensive tests covering:
+PikoDB includes 150+ comprehensive tests covering:
 
 - Basic operations (read, write, delete)
 - Concurrent operations
+- Failed-write rollback and lock behavior
+- Batch and convenience APIs
+- Export/import and package smoke scenarios
 - Expiration handling
 - Dictionary compression
 - Input validation and security
 - Durable writes options
 - Edge cases and error handling
 - Performance benchmarks
+
+### Mikro compatibility
+
+PikoDB also ships a second, engine-differentiated conformance gate: the
+critical paths below are bundled and executed under **both node and the
+[mikro](https://github.com/mikaelvesavuori/mikro) runtime**, with the
+transcripts byte-diffed (node is the oracle):
+
+```bash
+npm run test:mikro
+```
+
+It covers the group-commit write path, `compareAndSwap`, `batch`, TTL
+sweeps, typed `PikoTable` iteration, dictionary compression, the
+corruption quarantine, and — via a separate seed/verify phase across
+processes — a true cold load from disk. Mikro is a private sibling
+repository, so set `MIKRO_BIN` (e.g. `MIKRO_BIN=../mikro/build/mikro`);
+CI runs this job too (or skips it with a warning if `MIKRO_TOKEN` is not
+configured).
+
+Note for table iteration under mikro: `PikoTable`'s async iterator
+delegates with `for await … yield` rather than asyncgen `yield*` — the
+two are behavior-identical, and the form keeps PikoDB runnable under
+mikro's frozen language profile.
 
 ## Contributing
 

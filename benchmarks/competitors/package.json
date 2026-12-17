@@ -1,0 +1,14 @@
+{
+  "name": "pikodb-competitor-benchmarks",
+  "private": true,
+  "description": "Opt-in dev-only dependency set for PikoDB's comparative benchmarks. Nothing here is required to develop or use PikoDB itself; engines that are not installed are skipped gracefully by the suite.",
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "classic-level": "^3.0.0",
+    "lmdb": "^3.5.12",
+    "lowdb": "^8.0.1"
+  },
+  "allowScripts": {
+    "msgpackr-extract@3.0.7": true
+  }
+}
