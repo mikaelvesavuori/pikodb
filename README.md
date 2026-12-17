@@ -338,13 +338,13 @@ const db = new PikoDB({
 - ✅ Workloads where losing the last few milliseconds of writes is acceptable
 - ❌ Financial transactions or audit trails (use the default or `durableWrites`)
 
-**Benchmarks** — example numbers from an Apple M4 Pro. Run them yourself with `npm run bench`:
+**Benchmarks.** Measured on an Apple M4 Pro; `npm run bench` reruns them on your machine:
 
-| Scenario                                  | Before (write per op) | After: default               | After: commitDelay  |
-|-------------------------------------------|-----------------------|------------------------------|---------------------|
-| 1,000 concurrent writes, 20k-record table | ~6.3 s (~160 ops/s)   | ~9 ms (~115k ops/s)          | ~2 ms (~635k ops/s) |
-| 100 sequential writes, 20k-record table   | ~0.53 s               | ~0.63 s (unchanged contract) | ~1 ms               |
-| 5,000 random reads, 20k-record table      | n/a                   | ~5 ms (~920k ops/s)          | n/a                 |
+| Scenario                                  | One commit per op | Default (write-through) | `commitDelay`        |
+|-------------------------------------------|-------------------|-------------------------|----------------------|
+| 1,000 concurrent writes, 20k-record table | ~6.3 s (~160 ops/s) | ~9 ms (~115k ops/s)     | ~2 ms (~635k ops/s)  |
+| 100 sequential writes, 20k-record table   | ~0.53 s           | ~0.63 s                 | ~1 ms                |
+| 5,000 random reads, 20k-record table      | —                 | ~5 ms (~920k ops/s)     | —                    |
 
 **Trade-off comparison:**
 
