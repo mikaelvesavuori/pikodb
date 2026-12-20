@@ -39,6 +39,12 @@ export interface SharedDatabaseState {
   persistedTableNames: Set<string>;
   ticketSeq: number;
   flushTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * The encryption key this directory is open with in this process, if any.
+   * Shared so every instance on the same directory agrees on it — a missing
+   * or mismatched key is a hard error, never a silent downgrade.
+   */
+  encryptionKey?: Buffer;
 }
 
 export interface NormalizedWriteOptions {

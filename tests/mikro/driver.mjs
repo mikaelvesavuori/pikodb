@@ -193,6 +193,109 @@ async function corrupt() {
   console.log('corrupt: done');
 }
 
+const encKey = 'a'.repeat(64);
+const encKeyWrong = 'b'.repeat(64);
+
+// The encryption battery: the same logical operations as `full`, executed on an
+// encrypted database. Transcripts print values only (never ciphertext), so
+// node and mikro byte-match.
+async function encFull() {
+  const db = new PikoDB({ databaseDirectory: dir, encryptionKey: encKey });
+  await db.start();
+
+  await db.write('users', 'alice', { name: 'Alice', n: 42 });
+  await db.write('users', 'bob', { name: 'Bob', n: 7 });
+  const alice = await db.get('users', 'alice');
+  console.log('enc get alice:', json(alice));
+
+  await db.update('users', 'alice', (cur) => ({ ...cur, n: cur.n + 1 }));
+  console.log('enc update alice:', json(await db.get('users', 'alice')));
+
+  await db.writeMany('users', [
+    { key: 'w1', value: { v: 1 } },
+    { key: 'w2', value: { v: 2 } }
+  ]);
+  console.log('enc writeMany size:', json(await db.table('users').size()));
+
+  const casNew = await db.compareAndSwap('users', 'caskey', undefined, {
+    v: 'first'
+  });
+  console.log('enc cas:', json(casNew));
+
+  await db.batch([
+    { type: 'write', tableName: 'enc_a', key: 'a1', value: { t: 'a' } },
+    { type: 'write', tableName: 'enc_b', key: 'b1', value: { t: 'b' } }
+  ]);
+  console.log('enc batch a1:', json(await db.get('enc_a', 'a1')));
+  console.log('enc batch b1:', json(await db.get('enc_b', 'b1')));
+
+  await db.write('enc_ttl', 'gone', { dead: true }, { expirationTimestamp: 1 });
+  console.log('enc ttl sweep:', json(await db.cleanupAllExpired()));
+
+  db.addDictionary('fox', { deflate: { 'the quick brown fox': '~fox~' } });
+  await db.write('enc_dict', 'token', 'the quick brown fox', {
+    dictionaryName: 'fox'
+  });
+  console.log('enc dictionary:', json(await db.get('enc_dict', 'token')));
+
+  await db.write('enc_burst', 'b1', { i: 1 });
+  console.log('enc burst:', json(await db.get('enc_burst', 'b1')));
+
+  console.log('enc tables:', json(db.listTables().sort()));
+  await db.close();
+
+  const db2 = new PikoDB({
+    databaseDirectory: dir,
+    encryptionKey: encKey,
+    dictionaries: { fox: { deflate: { 'the quick brown fox': '~fox~' } } }
+  });
+  await db2.start();
+  console.log('enc reopen alice:', json(await db2.get('users', 'alice')));
+  console.log('enc reopen dict:', json(await db2.get('enc_dict', 'token')));
+  await db2.close();
+
+  console.log('enc-full: done');
+}
+
+// Cold-process migration: write PLAINTEXT fixture, close, then reopen WITH a
+// key — the migration must run during start() and the data must survive.
+async function encSeed() {
+  const db = new PikoDB({ databaseDirectory: dir });
+  await db.start();
+  await db.write('users', 'alice', { name: 'Alice', n: 42 });
+  await db.write('fruits', 'apple', { color: 'red' });
+  await db.close();
+  console.log('enc-seed: done');
+}
+
+async function encVerify() {
+  const db = new PikoDB({ databaseDirectory: dir, encryptionKey: encKey });
+  await db.start();
+  console.log('enc-verify tables:', json(db.listTables().sort()));
+  console.log('enc-verify users:', json(await db.get('users', 'alice')));
+  console.log('enc-verify fruits:', json(await db.get('fruits', 'apple')));
+  await db.close();
+  console.log('enc-verify: done');
+}
+
+// The directory after encVerify is fully encrypted; opening it with the WRONG
+// key must fail with an error, never a partial/empty load.
+async function encWrongKey() {
+  const db = new PikoDB({ databaseDirectory: dir, encryptionKey: encKeyWrong });
+  try {
+    await db.start();
+    console.log('enc-wrong-key: start unexpectedly succeeded');
+  } catch (error) {
+    const message = error?.message ? String(error.message) : String(error);
+    console.log('enc-wrong-key: threw:', true);
+    console.log(
+      'enc-wrong-key: marker:',
+      message.includes('decrypt') || message.includes('manifest')
+    );
+  }
+  console.log('enc-wrong-key: done');
+}
+
 const run =
   phase === 'seed'
     ? seed
@@ -200,7 +303,15 @@ const run =
       ? verify
       : phase === 'corrupt'
         ? corrupt
-        : full;
+        : phase === 'encfull'
+          ? encFull
+          : phase === 'encseed'
+            ? encSeed
+            : phase === 'encverify'
+              ? encVerify
+              : phase === 'encwrongkey'
+                ? encWrongKey
+                : full;
 
 run().catch((error) => {
   console.log('FATAL:', error?.message ? error.message : String(error));

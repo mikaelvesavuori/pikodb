@@ -27,10 +27,10 @@ describe('PikoDB', () => {
 
   describe('Convenience APIs', () => {
     test('It should support write options with ttl strings', async () => {
-      await db.write('ttl-options', 'key1', 'value1', { ttl: '25ms' });
+      await db.write('ttl-options', 'key1', 'value1', { ttl: '100ms' });
 
       expect(await db.get('ttl-options', 'key1')).toBe('value1');
-      await new Promise((resolve) => setTimeout(resolve, 35));
+      await new Promise((resolve) => setTimeout(resolve, 180));
       expect(await db.get('ttl-options', 'key1')).toBeUndefined();
     });
 

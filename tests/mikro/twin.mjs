@@ -106,6 +106,8 @@ const runEngine = (engine, phase, dbDir) => {
 // seed/verify/corrupt share one dir per engine; full gets its own (per engine).
 const persistentDir = (engine) => join(buildDir, `.tmp-${engine.name}`);
 const fullDir = (engine) => join(buildDir, `.tmp-${engine.name}-full`);
+const encPersistentDir = (engine) => join(buildDir, `.tmp-${engine.name}-enc`);
+const encFullDir = (engine) => join(buildDir, `.tmp-${engine.name}-encfull`);
 
 let failures = 0;
 const check = (phase, outputs) => {
@@ -148,6 +150,51 @@ check(
   'full',
   engines.map((e) => runEngine(e, 'full', fullDir(e)))
 );
+
+// The encrypted battery, fresh dir per engine
+check(
+  'encfull',
+  engines.map((e) => runEngine(e, 'encfull', encFullDir(e)))
+);
+
+// Cold-process migration: encseed writes plaintext, encverify opens WITH a
+// key (migrating on the fly), encwrongkey proves a wrong key cannot open it
+check(
+  'encseed',
+  engines.map((e) => runEngine(e, 'encseed', encPersistentDir(e)))
+);
+
+const encVerifyOut = engines.map((e) => {
+  const dbDir = encPersistentDir(e);
+  const result = spawnSync(e.cmd, [smokeOut], {
+    cwd: repoRoot,
+    env: { ...process.env, PIKODB_PHASE: 'encverify', PIKODB_DB_DIR: dbDir },
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024
+  });
+  return {
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+    status: result.status
+  };
+});
+check('encverify', encVerifyOut);
+
+const encWrongKeyOut = engines.map((e) => {
+  const dbDir = encPersistentDir(e);
+  const result = spawnSync(e.cmd, [smokeOut], {
+    cwd: repoRoot,
+    env: { ...process.env, PIKODB_PHASE: 'encwrongkey', PIKODB_DB_DIR: dbDir },
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024
+  });
+  return {
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+    status: result.status
+  };
+});
+check('encwrongkey', encWrongKeyOut);
 
 // --- seed, then cold verify, then corrupt (shared dir per engine)
 // seed: dir must be EMPTY for both engines (runner removes it)

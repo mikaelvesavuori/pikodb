@@ -86,8 +86,8 @@ PikoDB is built on three architectural pillars: **reliability**, **simplicity**,
 ### Implementation Details
 
 - A **database** is just a directory containing files (tables).
-- Each **table** is a JSON file stored on disk with a small PikoDB format marker.
-- The database directory has a manifest and lock file managed by PikoDB.
+- Each **table** is a JSON file stored on disk with a small PikoDB format marker — or AES-256-GCM ciphertext when you opt into encryption at rest (see below).
+- The database directory has a manifest and lock file managed by PikoDB (the manifest is encrypted with the same key when encryption is enabled).
 - Tables are loaded into memory as JavaScript `Map` objects for fast access.
 - All write operations use **atomic writes** (temp file → rename).
 - Records include automatic versioning and optional expiration timestamps.
@@ -103,7 +103,7 @@ PikoDB is built on three architectural pillars: **reliability**, **simplicity**,
 
 **A simple crash story.** A table file is always the complete old state or the complete new one, by construction of the atomic rename. No WAL to replay, no checkpoints, no compaction machinery, no recovery code path - if the process dies mid-write, the next `start()` loads the last completed snapshot. (Writes may sit in OS cache briefly; for power-loss durability use `durableWrites`, for raw write throughput use `commitDelay` - see Durability & Crash Safety.)
 
-**You can audit it.** The library consists of about 2,200 lines of TypeScript (zero dependencies, zero native code), and table files you can read with `cat`. The same engine also runs byte-identically under the [mikro runtime](https://github.com/mikaelvesavuori/mikro) - the conformance gate diffs the transcripts - which opens deployments Node's native surface cannot reach.
+**You can audit it.** The library consists of about 2,200 lines of TypeScript (zero dependencies, zero native code), and table files you can read with `cat` — unless you enable encryption at rest (see below), in which case, audit the key management instead. The same engine also runs byte-identically under the [mikro runtime](https://github.com/mikaelvesavuori/mikro) - the conformance gate diffs the transcripts - which opens deployments Node's native surface cannot reach.
 
 ### What PikoDB is not
 
@@ -379,6 +379,37 @@ const db = new PikoDB({
 
 **Recommendation**: Use default mode unless you absolutely cannot lose data or re-run failed operations.
 
+## Encryption at Rest
+
+PikoDB can encrypt **everything it writes to disk** — every table file and the manifest — with AES-256-GCM. Memory keeps the same plaintext representation as before; encryption happens at the serialize/deserialize boundary.
+
+```typescript
+const db = new PikoDB({
+  databaseDirectory: './data',
+  encryptionKey: process.env.PIKODB_ENCRYPTION_KEY // 32 bytes, hex or base64
+});
+```
+
+Generate a key with `openssl rand -hex 32` (or `openssl rand -base64 32`). **Passphrases are rejected on purpose** — they are silently brute-forceable, so key material must be generated.
+
+**What you get:**
+
+- Table files and the manifest become authenticated ciphertext (`magic || iv || GCM tag || ciphertext`), bound to their logical location — a table file swapped to another table, or a table/manifest swap, fails authentication instead of loading.
+- Files are written `0600` (tables and manifest) when encryption is enabled.
+- **One-way, transparent migration.** On the first `start()` with a key, plaintext tables on disk are loaded and rewritten encrypted in place (atomic rename, so a crash leaves either the old or the new file — never a torn one). The migration is immediate, not "on the next write", and is logged to stdout.
+- **Fail-closed everywhere.** A wrong key, a tampered ciphertext, or a missing key on an encrypted directory refuses to boot with a clear error. It never falls back to plaintext, never deletes or quarantines data, and never silently loads partial results.
+- TTLs, dictionary compression, batch writes, `commitDelay`, `durableWrites`, export/import all work unchanged (exports are decrypted JSON by design — they are for moving data, and they are yours to protect).
+- Identical behavior on the [mikro runtime](https://github.com/mikaelvesavuori/mikro) — the conformance twin gate runs the encrypted battery under both node and mikro, byte-for-byte.
+
+**What this does not buy you:**
+
+- **Nothing against a running process.** In-memory data is plaintext; this is at-rest protection for backups, snapshots and leaked copies of the directory.
+- **Nothing if the key lives in the same place as the data.** A `PIKODB_ENCRYPTION_KEY` checked into the same repo as `./data`, or a keyfile inside the data directory, protects the data from exactly nothing. Keep the key in a secrets manager, the environment, or a permission-restricted file outside the directory.
+- **No recovery.** A lost key means the data is unreadable. There is no recovery mechanism, backdoor, or reset beyond restoring from a backup made with the same key.
+- **Metadata.** Table file names on disk are table names. The manifest, however, is encrypted, and pre-encryption PikoDB versions refuse to open v2 manifests rather than misread them.
+
+**Key rotation** is a close-export-reimport-reopen cycle: `exportData()` → set the new key → `importData()`. (A first-class rekey is a possible future addition.)
+
 ## API Reference
 
 ### Constructor
@@ -393,6 +424,7 @@ new PikoDB(options: DatabaseOptions)
 - `dictionaries`: Optional object containing named dictionaries for compression (optional)
 - `durableWrites`: Enable durable writes for maximum durability (optional, default: false)
 - `commitDelay`: Debounce window in milliseconds for deferred commits (optional, default: 0 = write-through). With `commitDelay` set, writes resolve immediately and are committed to disk in batches at most this many milliseconds apart; see Deferred Commits above.
+- `encryptionKey`: Encrypt all table files and the manifest at rest with AES-256-GCM. Must be exactly 32 bytes, hex- or base64-encoded (e.g. from `openssl rand -hex 32`). Passphrases are rejected. See Encryption at Rest above (optional, default: disabled)
 
 **Examples:**
 
@@ -429,7 +461,8 @@ const db = new PikoDB({
   dictionaries: {
     metrics: { deflate: { sensor: 's', temperature: 't' } }
   },
-  durableWrites: true
+  durableWrites: true,
+  encryptionKey: process.env.PIKODB_ENCRYPTION_KEY
 });
 ```
 

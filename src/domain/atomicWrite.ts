@@ -4,14 +4,19 @@ import { dirname } from 'node:path';
 export async function atomicWriteFile(
   filePath: string,
   buffer: Buffer,
-  useFsync: boolean
+  useFsync: boolean,
+  mode?: number
 ): Promise<void> {
   const tempPath = `${filePath}.tmp.${Date.now()}.${Math.random()
     .toString(36)
     .substring(7)}`;
 
   try {
-    await writeFile(tempPath, buffer);
+    await writeFile(
+      tempPath,
+      buffer,
+      mode !== undefined ? { mode } : undefined
+    );
 
     if (useFsync) {
       const fileHandle = await open(tempPath, 'r+');

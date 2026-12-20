@@ -14,6 +14,30 @@ export interface DatabaseOptions {
   dictionaries?: { [key: string]: Dictionary };
   durableWrites?: boolean;
   /**
+   * Opt into encryption-at-rest for everything PikoDB writes to disk:
+   * table files and the manifest are AES-256-GCM ciphertexts (key bound to
+   * each file's location as additional authenticated data). The key must be
+   * exactly 32 bytes, hex- or base64-encoded — e.g. from
+   * `openssl rand -hex 32`. Passphrases are not accepted.
+   *
+   * Existing plaintext table files are migrated transparently on the first
+   * `start()` with a key: each is read, and rewritten encrypted in place
+   * (atomic rename, so a crash leaves either the old or the new file, never
+   * a torn one). Migration is one-way; there is no automatic path back.
+   *
+   * The key never leaves the process and is never written to disk by
+   * PikoDB. All instances opened on the same directory in one process must
+   * use the same key. The manifest records a short SHA-256 fingerprint of
+   * the key so a wrong key fails fast with a clear error.
+   *
+   * Note the threat model: this protects data at rest (backups, snapshots,
+   * leaked copies of the directory). It does not help once the process is
+   * running — in-memory data is plaintext — and a key stored next to the
+   * data directory protects nothing; keep the key elsewhere (KMS, secrets
+   * manager, environment) or in a separate, permission-restricted file.
+   */
+  encryptionKey?: string;
+  /**
    * Debounce window in milliseconds for deferred (group) commits.
    * When 0 (default), every mutating operation resolves only after its
    * data is committed to disk (write-through, with concurrent writes

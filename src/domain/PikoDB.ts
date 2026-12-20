@@ -32,10 +32,20 @@ import {
 } from '../utils/validation';
 import { atomicWriteFile } from './atomicWrite';
 import {
+  DecryptionError,
+  decryptBuffer,
+  encryptBuffer,
+  isEncryptedBuffer,
+  manifestAad,
+  parseEncryptionKey,
+  tableAad
+} from './encryption';
+import {
   EXPORT_FORMAT,
   LOCK_FILE,
   MANIFEST_FILE,
-  MANIFEST_FORMAT
+  MANIFEST_FORMAT,
+  MANIFEST_FORMAT_V1
 } from './constants';
 import { validateDictionaryName } from './dictionaryValidation';
 import {
@@ -65,11 +75,18 @@ export class PikoDB {
   private readonly state: SharedDatabaseState;
   private readonly useFsync: boolean;
   private readonly commitDelay: number;
+  private readonly encryptionKey?: Buffer;
   private started = false;
 
   constructor(options: DatabaseOptions) {
     this.databaseDirectory = resolve(options.databaseDirectory);
     this.useFsync = options.durableWrites ?? false;
+
+    // Malformed keys are a hard error at construction time — never at
+    // first write, never silently downgraded to plaintext.
+    const encryptionKey = options.encryptionKey
+      ? parseEncryptionKey(options.encryptionKey)
+      : undefined;
 
     const commitDelay = options.commitDelay ?? 0;
     if (!Number.isFinite(commitDelay) || commitDelay < 0) {
@@ -79,7 +96,13 @@ export class PikoDB {
     }
     this.commitDelay = commitDelay;
 
-    this.state = PikoDB.getState(this.databaseDirectory);
+    this.state = PikoDB.getState(this.databaseDirectory, encryptionKey);
+
+    // All instances on the same directory in this process must agree on
+    // the key: a mismatch means one of them would read ciphertext it
+    // cannot decrypt — or worse, flush plaintext over an encrypted file.
+    // getState() enforces this symmetrically; there is no mixed mode.
+    this.encryptionKey = encryptionKey;
 
     if (options.dictionaries) {
       for (const [name, dictionary] of Object.entries(options.dictionaries)) {
@@ -768,8 +791,30 @@ export class PikoDB {
     };
   }
 
-  private static getState(databaseDirectory: string): SharedDatabaseState {
+  private static getState(
+    databaseDirectory: string,
+    encryptionKey?: Buffer
+  ): SharedDatabaseState {
     let state = PikoDB.states.get(databaseDirectory);
+
+    if (encryptionKey) {
+      if (
+        state?.encryptionKey &&
+        state.encryptionKey.toString('hex') !== encryptionKey.toString('hex')
+      )
+        throw new Error(
+          'encryptionKey does not match the key already in use for this directory in this process. All instances on a directory must use the same key.'
+        );
+      if (state && !state.encryptionKey)
+        throw new Error(
+          'This directory is already open in this process without an encryptionKey. Close the plaintext instance before opening one with a key.'
+        );
+    } else if (state?.encryptionKey) {
+      throw new Error(
+        'This directory is already open in this process with an encryptionKey; every instance must be given the same key.'
+      );
+    }
+
     if (!state) {
       state = {
         data: new Map(),
@@ -782,7 +827,8 @@ export class PikoDB {
         flushJobs: new Map(),
         persistedTableNames: new Set(),
         ticketSeq: 0,
-        flushTimer: undefined
+        flushTimer: undefined,
+        encryptionKey
       };
       PikoDB.states.set(databaseDirectory, state);
     }
@@ -880,36 +926,88 @@ export class PikoDB {
     this.state.data.clear();
     this.state.tableNames.clear();
 
+    // Table files still in legacy plaintext JSON. They are loaded as-is and
+    // re-written encrypted at the end of this method — one-way, atomic
+    // (rename per table), and invisible to callers.
+    const plaintextTables = new Set<string>();
+
     if (manifest) {
       for (const tableName of manifest.tables) {
         validateTableName(tableName);
         this.state.tableNames.add(tableName);
-        await this.loadTable(tableName, true);
+        await this.loadTable(tableName, true, plaintextTables);
       }
       this.state.persistedTableNames = new Set(manifest.tables);
-      return;
+    } else {
+      const entries = readdirSync(this.databaseDirectory, {
+        withFileTypes: true
+      });
+
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        if (this.shouldSkipDirectoryEntry(entry.name)) continue;
+
+        const loaded = await this.loadTable(entry.name, false, plaintextTables);
+        if (loaded) this.state.tableNames.add(entry.name);
+      }
+
+      await this.persistManifest();
     }
 
-    const entries = readdirSync(this.databaseDirectory, {
-      withFileTypes: true
-    });
-
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      if (this.shouldSkipDirectoryEntry(entry.name)) continue;
-
-      const loaded = await this.loadTable(entry.name, false);
-      if (loaded) this.state.tableNames.add(entry.name);
+    if (this.encryptionKey && plaintextTables.size > 0) {
+      // Re-encrypt the migrated tables immediately rather than "on the next
+      // write": an encryption-at-rest guarantee that only holds for future
+      // writes is not a guarantee. Flush directly — this code runs inside
+      // start(), so the re-entrant flush()/ensureReady() path would
+      // deadlock by re-entering loadExistingTables.
+      for (const tableName of plaintextTables) await this.markDirty(tableName);
+      await Promise.all(
+        Array.from(this.state.dirtyTables.keys()).map((tableName) =>
+          this.enqueueFlush(tableName)
+        )
+      );
+      // stdout (not console.warn) so the mikro-vs-node conformance twin
+      // sees an identical line on both engines. Fixed format: sorted
+      // names, count — deterministic by construction.
+      console.log(
+        `[pikodb] migrated ${plaintextTables.size} plaintext table(s) to encrypted storage: ${Array.from(plaintextTables).sort().join(',')}`
+      );
+      await this.persistManifest();
     }
-
-    await this.persistManifest();
   }
 
   private async readManifest(): Promise<SerializedManifest | undefined> {
     if (!existsSync(this.manifestPath())) return undefined;
 
-    const parsed = JSON.parse(await readFile(this.manifestPath(), 'utf8'));
-    if (parsed?.format !== MANIFEST_FORMAT || !Array.isArray(parsed.tables))
+    const raw = await readFile(this.manifestPath());
+
+    let parsed: any;
+    if (isEncryptedBuffer(raw)) {
+      if (!this.encryptionKey)
+        throw new DecryptionError(
+          'The PikoDB manifest is encrypted but no encryptionKey was provided. Refusing to open.'
+        );
+      let decrypted: Buffer;
+      try {
+        decrypted = decryptBuffer(raw, manifestAad(), this.encryptionKey);
+      } catch {
+        throw new DecryptionError(
+          'The PikoDB manifest could not be decrypted: wrong encryption key, or the manifest was tampered with. Refusing to open.'
+        );
+      }
+      parsed = JSON.parse(decrypted.toString('utf8'));
+    } else {
+      parsed = JSON.parse(raw.toString('utf8'));
+    }
+
+    // v1 manifests (pre-encryption PikoDB) are accepted on read; all new
+    // manifests are written as v2 — which pre-encryption releases refuse to
+    // open rather than silently loading an empty database.
+    if (
+      (parsed?.format !== MANIFEST_FORMAT &&
+        parsed?.format !== MANIFEST_FORMAT_V1) ||
+      !Array.isArray(parsed.tables)
+    )
       throw new Error('Invalid PikoDB manifest');
 
     return {
@@ -1123,6 +1221,21 @@ export class PikoDB {
    * table file) is rolled back to the start of the batch and the failure is
    * propagated to the awaiting operations.
    */
+  /**
+   * Encrypt a serialized table payload when a key is configured, and pick a
+   * restrictive file mode for the table file. Plaintext mode is unchanged.
+   */
+  private maybeEncryptTable(
+    buffer: Buffer,
+    tableName: string
+  ): { buffer: Buffer; mode?: number } {
+    if (!this.encryptionKey) return { buffer };
+    return {
+      buffer: encryptBuffer(buffer, tableAad(tableName), this.encryptionKey),
+      mode: 0o600
+    };
+  }
+
   private async flushTable(tableName: string): Promise<void> {
     const entry = this.state.dirtyTables.get(tableName);
     if (!entry) return;
@@ -1134,8 +1247,16 @@ export class PikoDB {
     }
 
     try {
-      const buffer = serializeTable(table, (name) => this.getDictionary(name));
-      await atomicWriteFile(this.tablePath(tableName), buffer, this.useFsync);
+      const serialized = serializeTable(table, (name) =>
+        this.getDictionary(name)
+      );
+      const { buffer, mode } = this.maybeEncryptTable(serialized, tableName);
+      await atomicWriteFile(
+        this.tablePath(tableName),
+        buffer,
+        this.useFsync,
+        mode
+      );
       this.state.dirtyTables.delete(tableName);
 
       if (this.manifestNeedsWrite()) await this.persistManifest();
@@ -1168,10 +1289,16 @@ export class PikoDB {
     this.state.tableNames.add(tableName);
 
     try {
-      const buffer = serializeTable(entry.before, (name) =>
+      const serialized = serializeTable(entry.before, (name) =>
         this.getDictionary(name)
       );
-      await atomicWriteFile(this.tablePath(tableName), buffer, this.useFsync);
+      const { buffer, mode } = this.maybeEncryptTable(serialized, tableName);
+      await atomicWriteFile(
+        this.tablePath(tableName),
+        buffer,
+        this.useFsync,
+        mode
+      );
     } catch {
       // Best effort: memory now holds the last durable state even if the
       // rollback write could not be persisted.
@@ -1219,7 +1346,8 @@ export class PikoDB {
 
   private async loadTable(
     tableName: string,
-    knownTable: boolean
+    knownTable: boolean,
+    plaintextSink?: Set<string>
   ): Promise<boolean> {
     const filePath = this.tablePath(tableName);
 
@@ -1228,18 +1356,34 @@ export class PikoDB {
       return false;
     }
 
-    try {
-      const buffer = await readFile(filePath);
+    const buffer = await readFile(filePath);
+    const encrypted = isEncryptedBuffer(buffer);
 
-      if (buffer.length === 0) {
+    // Failures here are never "skip the table": a file carrying the
+    // encryption header is ours, and being unable to open it means a wrong
+    // key or tampering — abort, and never move the file aside.
+    const payload = encrypted
+      ? (() => {
+          if (!this.encryptionKey)
+            throw new DecryptionError(
+              `Table "${tableName}" is encrypted but no encryptionKey was provided to this PikoDB instance. Refusing to load it.`
+            );
+          return decryptBuffer(buffer, tableAad(tableName), this.encryptionKey);
+        })()
+      : buffer;
+
+    try {
+      if (payload.length === 0) {
         this.state.data.set(tableName, new Map());
+        if (!encrypted && plaintextSink) plaintextSink.add(tableName);
         return true;
       }
 
-      const tableData = deserializeTable(buffer, tableName, (name) =>
+      const tableData = deserializeTable(payload, tableName, (name) =>
         this.getDictionary(name)
       );
       this.state.data.set(tableName, tableData);
+      if (!encrypted && plaintextSink) plaintextSink.add(tableName);
       return true;
     } catch (error) {
       if (!knownTable) return false;
@@ -1259,10 +1403,15 @@ export class PikoDB {
       tables: Array.from(this.state.tableNames).sort()
     };
 
+    let buffer: Buffer = Buffer.from(JSON.stringify(manifest), 'utf8');
+    if (this.encryptionKey)
+      buffer = encryptBuffer(buffer, manifestAad(), this.encryptionKey);
+
     await atomicWriteFile(
       this.manifestPath(),
-      Buffer.from(JSON.stringify(manifest), 'utf8'),
-      this.useFsync
+      buffer,
+      this.useFsync,
+      this.encryptionKey ? 0o600 : undefined
     );
 
     this.state.persistedTableNames = new Set(this.state.tableNames);
